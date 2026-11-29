@@ -147,3 +147,46 @@ columns go into a 16-slot `SmallVec`, so there is no heap allocation unless more
 than 16 columns hold data. Covered by `tests_add_number_columns` in the same
 file: the results match a hand-written row-major sum bit for bit, and all-null
 input leaves +0.0.
+
+## Tall criteria masks are kept for one *IFS call
+
+`crates/formualizer-eval/src/builtins/math/criteria_aggregates.rs` adds
+`CRITERIA_MASK_TALL_MEMO_BYTES` (16 MiB), `CRITERIA_MASK_TALL_MIN_BYTES` (16 KiB)
+and `CriteriaMaskMemo::tall_bytes`. In `get_or_build`, a mask that misses the
+1 MiB per-call budget but is over the floor is now kept in the same map and
+charged to `tall_bytes`. Upstream returned such a mask and dropped it (#419 and
+#431 did that on purpose), so the chunk loop in `eval_if_core` rebuilt it for
+every row chunk: quadratic in rows.
+
+Grid-v3 hits this on whole-column *IFS recalc (`server/rust/src/sheet/actor/poison.rs`)
+on sheets up to `MAX_SHEET_ROWS = 10,000,000` (`server/rust/src/config.rs`).
+Regression test: `server/rust/tests/criteria_mask_scale.rs`. Fork tests:
+`tests_tall_criteria_masks` in the same file, plus a one-line edit to upstream's
+`criteria_mask_memo_is_lazy_and_bounded` (it removes the retained oversized mask
+before measuring the 1 MiB table).
+
+Why 16 MiB: it matches upstream's cross-formula `criteria_mask_cache::MAX_BYTES`.
+A mask is rows/8 bytes: 1.25 MB at 10M rows, 2.5 MB at 20M. The budget holds 13
+full-height criteria at 10M, 6 at 20M, or one mask up to about 134M rows, per
+call, and is freed on return. Why a 16 KiB floor: masks up to about 126k rows
+are cheap to rebuild and stay on upstream's path, which bounds thousands of tiny
+wide-COUNTIF masks. Masks that fit 1 MiB behave as upstream.
+
+Ceiling: past 16 MiB the extra masks rebuild per chunk, quadratic as upstream.
+Upgrade path: raise the constant or make it an `EvalConfig` budget. Delete this
+entry and the hunk when upstream retains tall masks.
+
+Upstream check, 2026-11-29: v0.16.0 `2b5cbc36` has the block identical. No
+upstream PR (user decision).
+
+Before (0.15 fork, release, 32,768-row chunks): 10M rows 1 text criterion 12.5 s,
+2 criteria 17.3 s; 20M rows 51 s / 74 s; 8M rows with 2 criteria 3.8 s; COUNTIFS
+10M 13.7 s; SUMIF 10M 12.4 s. Regression test unpatched (debug, 400k rows,
+1,024-row chunks, 8 vs 22 criteria): t_ref 293 ms, t_over 27.05 s, ratio 92.2.
+
+After (patched, same harness and machine, 2026-11-29; first formula / a second
+formula that reuses the lowercased text): 10M rows 1 text criterion 358 / 249 ms,
+2 criteria 544 / 94 ms; 20M rows 680 / 182 ms and 1,150 / 253 ms; 8M rows with
+2 criteria 423 / 75 ms; COUNTIFS 10M 259 / 47 ms (2 criteria 493 / 66 ms); SUMIF
+10M 289 / 74 ms. One run each; every value matched a plain loop. Regression test
+patched (debug): t_ref 294 ms, t_over 752 ms, ratio 2.6.

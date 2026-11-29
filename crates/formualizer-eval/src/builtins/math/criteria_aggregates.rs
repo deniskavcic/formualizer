@@ -188,11 +188,29 @@ fn range_or_scalar<'a, 'b>(
 // used for the current chunk, but is not retained. Keep the row-major reduction
 // order unchanged (including floating-point summation order).
 const CRITERIA_MASK_MEMO_BYTES: usize = 1024 * 1024;
+// INFObySolved: a mask over CRITERIA_MASK_TALL_MIN_BYTES that misses the 1 MiB
+// budget is still kept for the rest of this call, so a whole-column *IFS builds
+// it once, not once per row chunk (quadratic). Caller: grid-v3 recalc
+// (server/rust/src/sheet/actor/poison.rs) of whole-column *IFS on sheets up to
+// MAX_SHEET_ROWS = 10,000,000 (server/rust/src/config.rs); regression test
+// server/rust/tests/criteria_mask_scale.rs. A mask is rows/8 bytes: 1.25 MB per
+// criterion at 10M rows, 2.5 MB at 20M. 16 MiB, the size of the cross-formula
+// criteria_mask_cache::MAX_BYTES, holds 13 full-height criteria at 10M, 6 at
+// 20M, one mask up to about 134M rows; it is per call and freed on return.
+// Ceiling: masks past it rebuild per chunk, quadratic as upstream. Upgrade:
+// raise it or make it an EvalConfig budget; delete this when upstream retains
+// tall masks. The floor leaves masks up to about 126k rows, cheap to rebuild and
+// what the 1 MiB bound exists for (e.g. thousands of tiny wide-COUNTIF masks),
+// on upstream's path.
+const CRITERIA_MASK_TALL_MEMO_BYTES: usize = 16 * 1024 * 1024;
+const CRITERIA_MASK_TALL_MIN_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 struct CriteriaMaskMemo {
     masks: rustc_hash::FxHashMap<(usize, usize), Option<std::sync::Arc<BooleanArray>>>,
     bytes: usize,
+    // INFObySolved: charge of masks kept under CRITERIA_MASK_TALL_MEMO_BYTES.
+    tall_bytes: usize,
 }
 
 impl CriteriaMaskMemo {
@@ -215,6 +233,12 @@ impl CriteriaMaskMemo {
             .saturating_add(512);
         if bytes <= CRITERIA_MASK_MEMO_BYTES.saturating_sub(self.bytes) {
             self.bytes += bytes;
+            self.masks.insert(key, mask.clone());
+        } else if bytes > CRITERIA_MASK_TALL_MIN_BYTES
+            && bytes <= CRITERIA_MASK_TALL_MEMO_BYTES.saturating_sub(self.tall_bytes)
+        {
+            // INFObySolved: keep a tall mask for this call; see CRITERIA_MASK_TALL_MEMO_BYTES.
+            self.tall_bytes += bytes;
             self.masks.insert(key, mask.clone());
         }
         mask
@@ -2132,7 +2156,9 @@ mod tests {
         let oversized =
             std::sync::Arc::new(BooleanArray::from(vec![true; CRITERIA_MASK_MEMO_BYTES * 8]));
         assert!(memo.get_or_build((2, 0), || Some(oversized)).is_some());
-        assert!(!memo.masks.contains_key(&(2, 0)));
+        // INFObySolved: tall masks are now retained (see CRITERIA_MASK_TALL_MEMO_BYTES);
+        // take it out so the gate below still measures only the 1 MiB table.
+        assert!(memo.masks.remove(&(2, 0)).is_some());
         // COUNTIF on a one-row wide range builds distinct tiny masks, not shared
         // buffers. Include both mask allocations and the backing table in the gate.
         for col in 1..16_384 {
@@ -2619,5 +2645,132 @@ mod tests {
             f.dispatch(&args, &ctx.function_context(None)).unwrap(),
             LiteralValue::Number(1500.0)
         );
+    }
+}
+
+// INFObySolved: tests for retained tall criteria masks (CRITERIA_MASK_TALL_MEMO_BYTES); grid-v3 caller test server/rust/tests/criteria_mask_scale.rs.
+#[cfg(test)]
+mod tests_tall_criteria_masks {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    fn mask(rows: usize) -> Arc<BooleanArray> {
+        Arc::new(BooleanArray::from(vec![true; rows]))
+    }
+
+    // Ask for `key` as the chunk loop does, `calls` times; returns builds run.
+    fn ask_repeatedly(
+        memo: &mut CriteriaMaskMemo,
+        key: (usize, usize),
+        calls: usize,
+        mask: &Arc<BooleanArray>,
+    ) -> usize {
+        let builds = Cell::new(0);
+        for _ in 0..calls {
+            let got = memo
+                .get_or_build(key, || {
+                    builds.set(builds.get() + 1);
+                    Some(mask.clone())
+                })
+                .expect("mask");
+            assert!(Arc::ptr_eq(&got, mask));
+        }
+        builds.get()
+    }
+
+    #[test]
+    fn over_budget_criteria_mask_is_built_once_per_call() {
+        let mut memo = CriteriaMaskMemo::default();
+        // Leaves under 16 KiB of the 1 MiB budget, so the tall key below misses it.
+        let filler = mask(8_350_000);
+        assert_eq!(ask_repeatedly(&mut memo, (0, 0), 1, &filler), 1);
+        assert!(memo.bytes + CRITERIA_MASK_TALL_MIN_BYTES > CRITERIA_MASK_MEMO_BYTES);
+        assert_eq!(memo.tall_bytes, 0);
+
+        let tall = mask(200_000);
+        assert!(tall.get_array_memory_size() > CRITERIA_MASK_TALL_MIN_BYTES);
+        assert_eq!(ask_repeatedly(&mut memo, (1, 0), 400, &tall), 1);
+        assert!(memo.tall_bytes > 0);
+    }
+
+    #[test]
+    fn two_eight_million_row_criteria_masks_are_each_built_once() {
+        let mut memo = CriteriaMaskMemo::default();
+        let first = mask(8_000_000);
+        let second = mask(8_000_000);
+        assert_eq!(ask_repeatedly(&mut memo, (0, 0), 300, &first), 1);
+        assert!(memo.bytes > 0);
+        assert_eq!(memo.tall_bytes, 0);
+        assert_eq!(ask_repeatedly(&mut memo, (1, 0), 300, &second), 1);
+        assert!(memo.tall_bytes > 0);
+        assert!(memo.bytes <= CRITERIA_MASK_MEMO_BYTES);
+        assert_eq!(ask_repeatedly(&mut memo, (0, 0), 5, &first), 0);
+    }
+
+    #[test]
+    fn tall_criteria_mask_budget_cap_is_respected() {
+        let mut memo = CriteriaMaskMemo::default();
+        let big = mask(3 * 1024 * 1024 * 8);
+        let mut retained = 0;
+        let mut dropped = 0;
+        for col in 0..8 {
+            let builds = ask_repeatedly(&mut memo, (0, col), 3, &big);
+            assert!(memo.tall_bytes <= CRITERIA_MASK_TALL_MEMO_BYTES);
+            assert!(memo.bytes <= CRITERIA_MASK_MEMO_BYTES);
+            if memo.masks.contains_key(&(0, col)) {
+                assert_eq!(builds, 1);
+                retained += 1;
+            } else {
+                assert_eq!(builds, 3, "an unretained mask is rebuilt on every call");
+                dropped += 1;
+            }
+        }
+        assert_eq!(retained, 5);
+        assert_eq!(dropped, 3);
+    }
+
+    #[test]
+    fn tiny_criteria_masks_never_use_tall_budget() {
+        let mut memo = CriteriaMaskMemo::default();
+        let tiny = mask(1);
+        for col in 0..16_384 {
+            memo.get_or_build((0, col), || Some(tiny.clone()));
+        }
+        assert_eq!(memo.tall_bytes, 0);
+        assert!(memo.bytes <= CRITERIA_MASK_MEMO_BYTES);
+        let missed = (0..16_384)
+            .find(|col| !memo.masks.contains_key(&(0, *col)))
+            .expect("1 MiB budget must overflow");
+        assert_eq!(ask_repeatedly(&mut memo, (0, missed), 4, &tiny), 4);
+        assert_eq!(memo.tall_bytes, 0);
+    }
+
+    // Memo-level stand-in for an engine run: server/rust/tests/criteria_mask_scale.rs
+    // covers the engine. Chunk slices of a retained mask must equal slices of a
+    // freshly built one at every chunk offset.
+    #[test]
+    fn retained_criteria_mask_slices_match_fresh_build() {
+        let rows = 140_000usize;
+        let values: Vec<i64> = (0..rows as i64).map(|i| i % 7).collect();
+        let build = || {
+            Some(Arc::new(BooleanArray::from(
+                values.iter().map(|v| *v == 3).collect::<Vec<_>>(),
+            )))
+        };
+        let mut memo = CriteriaMaskMemo::default();
+        let fresh = build().unwrap();
+        // Exhaust the 1 MiB budget so the mask under test lands in the tall one.
+        memo.get_or_build((9, 0), || Some(mask(8_350_000)));
+        let chunk = 1_024;
+        let mut total = 0usize;
+        for offset in (0..rows).step_by(chunk) {
+            let len = chunk.min(rows - offset);
+            let kept = memo.get_or_build((0, 0), build).unwrap();
+            assert_eq!(kept.slice(offset, len), fresh.slice(offset, len));
+            total += kept.slice(offset, len).true_count();
+        }
+        assert_eq!(total, values.iter().filter(|v| **v == 3).count());
+        assert!(memo.tall_bytes > 0);
     }
 }
